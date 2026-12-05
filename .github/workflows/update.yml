@@ -38,8 +38,31 @@ jobs:
           mkdir -p _site
           cp odds.html _site/index.html
           cp odds.html data.json _site/
-      - uses: actions/upload-pages-artifact@v3
+      - id: upload
+        uses: actions/upload-pages-artifact@v3
         with:
           path: _site
+      # actions/deploy-pages can't find artifacts in SHA-256 repositories,
+      # so deploy through the Pages API with the uploaded artifact's id.
       - id: deploy
-        uses: actions/deploy-pages@v4
+        name: Deploy to GitHub Pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact_id }}
+        run: |
+          oidc=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -r .value)
+          body=$(jq -n --argjson id "$ARTIFACT_ID" --arg v "$GITHUB_SHA" --arg t "$oidc" '{artifact_id:$id, pages_build_version:$v, oidc_token:$t}')
+          resp=$(gh api -X POST "repos/$GITHUB_REPOSITORY/pages/deployments" --input - <<<"$body")
+          echo "$resp" | jq '{status_url, page_url}'
+          echo "page_url=$(echo "$resp" | jq -r .page_url)" >> "$GITHUB_OUTPUT"
+          status_url=$(echo "$resp" | jq -r .status_url)
+          for i in $(seq 1 60); do
+            status=$(gh api "$status_url" -q .status)
+            echo "deployment status: $status"
+            case "$status" in
+              succeed) exit 0 ;;
+              deployment_failed|deployment_lost|deployment_content_failed|deployment_perms_error|deployment_attempt_error) exit 1 ;;
+            esac
+            sleep 5
+          done
+          echo "timed out waiting for deployment"; exit 1
