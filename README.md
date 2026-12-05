@@ -19,14 +19,21 @@ python3 -m http.server 8000           # in another terminal; open http://localho
 - **Any static host or server:** run `python3 update.py` from cron and serve `odds.html` and
   `data.json` from the same directory.
 
-## What updates and what doesn't
+## Severity ladder
 
-Live: the price-history chart, the June 2027 Manifold scenarios, Polymarket deadline strips,
-Kalshi and Polymarket comparisons, related Manifold markets, and Futuur prices.
+`markets.json` defines the levels (0–8) and every market shown on the Severity ladder,
+The Dec 2 finding and Response tabs: its venue reference, level, badges and notes.
+Supported kinds: `pm` (Polymarket event slug), `kx` (Kalshi event ticker), `mf` (Manifold
+binary slug), `mf-multi` (Manifold multiple-choice slug), `series` (a contract already in the
+chart data) and `static` (venues without a usable API). Adding an entry is enough: the next
+`update.py` run fetches it, renders its row and starts charting every contract in it.
 
-Static (no usable public API): Metaculus, OPINION and Predict.fun figures, plus all written
-commentary and evidence notes, which date from December 2, 2026.
+Badges: cost (`theory`, `real`, `signal`, `policy`), mechanism (`classical`, `quantum`,
+`either`) and `confirm` (`official` or `private`), taken from each market's resolution rules.
 
-To track another contract, add an entry to the JSON in `#co-history-data` inside `odds.html`
-with a `ledger` URL of the same form as its neighbours, then run `update.py`.
+## What doesn't update
+
+Metaculus, OPINION and Predict.fun figures are December 2 snapshots (no usable public API),
+as is the written commentary on the Compare venues and Unpriced scenarios tabs.
+
 `odds.snapshot-2026-12-02.html` is the original, unmodified page.

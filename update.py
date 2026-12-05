@@ -86,7 +86,9 @@ def qs(url):
 # ---------------- formatting ----------------
 
 def num(v, places=1):
-    s = f'{v:.{places}f}'.rstrip('0').rstrip('.')
+    s = f'{v:.{places}f}'
+    if '.' in s:
+        s = s.rstrip('0').rstrip('.')
     return s if s != '-0' else '0'
 
 
@@ -249,6 +251,254 @@ class Futuur:
         return dict(points=compress(pts), opened=s.get('opened'), end=s.get('end'), resolution=s.get('resolution'))
 
 
+# ---------------- severity ladder ----------------
+
+MARKETS = os.path.join(HERE, 'markets.json')
+SECTION_GROUP = {'finding': 'Dec 2 finding', 'response': 'Response'}
+COST = {'theory': 'Theory counts', 'real': 'Real break required', 'signal': 'Indirect signal', 'policy': 'Policy or adoption'}
+MECH = {'classical': 'Classical', 'quantum': 'Quantum', 'either': 'Classical or quantum'}
+CONFIRM = {'official': 'Official statement counts', 'private': 'Private result counts'}
+BASIS = {
+    'Manifold': 'Play-money pool probability after each price-changing trade, including the opening pool price and any settlement.',
+    'Kalshi': 'Last executed Yes price. A price can persist between trades and differ from the current bid or ask.',
+    'Polymarket': 'Sampled Yes price from the exchange: hourly over the full history, every five minutes over the past week and every minute over the past day. Early marks can reflect a wide opening spread.',
+}
+
+
+def parse_date(text):
+    for fmt in ('%B %d, %Y', '%b %d, %Y'):
+        try:
+            return datetime.strptime((text or '').strip(), fmt).date()
+        except ValueError:
+            pass
+    return None
+
+
+def date_label(d):
+    end_of_month = (d + timedelta(days=1)).day == 1
+    return d.strftime('%b') + ('' if end_of_month else f' {d.day}') + f' ’{d:%y}'
+
+
+def kalshi_deadline(m):
+    sub = (m.get('yes_sub_title') or '').strip()
+    hit = re.fullmatch(r'Before (\d{4})', sub)
+    if hit:
+        return datetime(int(hit.group(1)) - 1, 12, 31).date()
+    d = parse_date(sub.replace('Before ', ''))
+    if d:
+        return d - timedelta(days=1)
+    ct = iso_ts(m.get('close_time'))
+    return datetime.fromtimestamp(ct - 6 * 3600, timezone.utc).date() if ct else None
+
+
+def poly_price(m):
+    """(display text, percent, wide spread?) as Polymarket displays a market: the book midpoint."""
+    prices = json.loads(m.get('outcomePrices') or '[]')
+    if m.get('closed') and prices and float(prices[0]) in (0.0, 1.0):
+        return ('YES', 100.0, False) if float(prices[0]) == 1 else ('NO', 0.0, False)
+    bid, ask, last = (float(m[k]) if m.get(k) not in (None, '') else None for k in ('bestBid', 'bestAsk', 'lastTradePrice'))
+    if prices:
+        p = float(prices[0])
+    elif bid is not None and ask is not None:
+        p = (bid + ask) / 2
+    elif last is not None:
+        p = last
+    else:
+        return '—', None, False
+    wide = bid is not None and ask is not None and ask - bid > 0.10
+    return show_pct(p * 100), p * 100, wide
+
+
+def short_label(labels, text):
+    for prefix, short in (labels or {}).items():
+        if text.startswith(prefix):
+            return short
+    return text if len(text) <= 48 else text[:46].rstrip() + '…'
+
+
+def entry_group(levels, e):
+    if e['section'] == 'ladder':
+        lvl = next(l for l in levels if l['id'] == e['level'])
+        return f'Level {lvl["id"]} · {lvl["name"]}'
+    return SECTION_GROUP[e['section']]
+
+
+def discover(cfg, venues, series, failures):
+    """Fetch each configured market and add chart series for contracts not yet tracked."""
+    mf, kx, pm = venues['Manifold'], venues['Kalshi'], venues['Polymarket']
+    by_id = {s['id']: s for s in series}
+    grouped = set()
+
+    def track(sid, group, spec):
+        if sid not in by_id:
+            s = {'id': sid, 'opened': None, 'through': None, 'end': None, 'resolution': None, 'points': [],
+                 'basis': BASIS.get(spec['venue'], ''), **spec}
+            series.append(s)
+            by_id[sid] = s
+        if sid not in grouped:
+            by_id[sid]['group'] = group
+            grouped.add(sid)
+        return sid
+
+    def one(e):
+        group = entry_group(cfg['levels'], e)
+        kind, chips, ids = e['kind'], [], []
+        model = {**e, 'chips': chips, 'series_ids': ids}
+        if kind == 'pm':
+            ev = get('https://gamma-api.polymarket.com/events?slug=' + urllib.parse.quote(e['event']))[0]
+            model.update(venue='Polymarket', url=f'https://polymarket.com/event/{e["event"]}', meta=f'${float(ev.get("volume") or 0):,.0f} traded')
+            for i, m in enumerate(ev.get('markets', [])):
+                pm.meta[str(m['id'])] = m
+                raw = m.get('groupItemTitle') or m.get('question') or ''
+                d = parse_date(raw)
+                label = date_label(d) if d else short_label(e.get('labels'), raw)
+                text, p, wide = poly_price(m)
+                order = d.toordinal() if d else (-(p or 0) if e.get('sortByPrice') else i)
+                chips.append({'label': label, 'text': text, 'order': order, 'sub': 'wide spread' if wide else ''})
+                tokens = json.loads(m.get('clobTokenIds') or '[]')
+                if tokens:
+                    ids.append(track(f'poly-{m["id"]}', group, {
+                        'venue': 'Polymarket', 'short': f'{e.get("short", e["title"])} · {label}', 'label': f'{e["title"]} · {label}',
+                        'source': model['url'],
+                        'ledger': f'https://clob.polymarket.com/prices-history?market={tokens[0]}&interval=max&fidelity=60'}))
+        elif kind == 'kx':
+            ev = get(f'{Kalshi.BASE}/events/{e["event"]}?with_nested_markets=true')['event']
+            link = (e.get('links') or [[None, f'https://kalshi.com/markets/{ev["series_ticker"].lower()}']])[0][1]
+            vol = 0
+            model.update(venue='Kalshi', url=link)
+            for m in ev['markets']:
+                kx.markets[m['ticker']] = m
+                d = kalshi_deadline(m)
+                label = date_label(d) if d else m.get('yes_sub_title') or m['ticker']
+                v = float(m.get('volume_fp') or 0)
+                vol += v
+                if m.get('result'):
+                    text = m['result'].upper()
+                else:
+                    bid, ask = float(m.get('yes_bid_dollars') or 0) * 100, float(m.get('yes_ask_dollars') or 0) * 100
+                    text = f'{num(bid)}–{num(ask)}%'
+                chips.append({'label': label, 'text': text, 'sub': 'no trades' if v == 0 else '', 'order': d.toordinal() if d else 0})
+                ids.append(track(m['ticker'], group, {
+                    'venue': 'Kalshi', 'short': f'{e.get("short", e["title"])} · {label}', 'label': f'{e["title"]} · {label}', 'source': link,
+                    'ledger': f'{Kalshi.BASE}/markets/trades?ticker={m["ticker"]}'}))
+            model['meta'] = f'{vol:,.0f} contracts traded · bid–ask shown'
+        elif kind in ('mf', 'mf-multi'):
+            m = get('https://api.manifold.markets/v0/slug/' + e['slug'])
+            mf.markets[m['id']] = m
+            n = m.get('uniqueBettorCount', 0)
+            model.update(venue='Manifold', url=m['url'], meta=f'{mana(m.get("volume", 0))} play money · {n:,} trader{"s" if n != 1 else ""}')
+            ledger = f'https://api.manifold.markets/v0/bets?contractId={m["id"]}&limit=1000'
+            if kind == 'mf':
+                text = m.get('resolution') if m.get('isResolved') else f'{num(m["probability"] * 100, 1)}%'
+                chips.append({'label': e.get('deadline', ''), 'text': text, 'order': 0})
+                ids.append(track(f'mf-{e["key"]}', group, {'venue': 'Manifold', 'short': e.get('short', e['title']), 'label': e['title'],
+                                                         'source': m['url'], 'ledger': ledger}))
+            else:
+                answers = sorted(m.get('answers', []), key=lambda a: -a.get('probability', 0))[:e.get('top', 6)]
+                for i, a in enumerate(answers):
+                    label = short_label(e.get('labels'), a['text'])
+                    text = a.get('resolution') or f'{num(a["probability"] * 100, 1)}%'
+                    chips.append({'label': label, 'text': text, 'order': i})
+                    ids.append(track(f'mf-{e["key"]}-{a["id"]}', group, {'venue': 'Manifold', 'short': label, 'label': f'{e["title"]} · {label}',
+                                                                      'source': f'{m["url"]}?answerId={a["id"]}', 'ledger': ledger}))
+        elif kind == 'series':
+            s = by_id[e['series']]
+            ids.append(track(s['id'], group, {}))
+            model.update(venue=s['venue'], url=s['source'])
+        elif kind == 'static':
+            model.update(url=e['url'], meta=e.get('meta', ''))
+            chips.extend({'label': l, 'text': t, 'order': i} for i, (l, t) in enumerate(e['chips']))
+        chips.sort(key=lambda c: c['order'])
+        return model
+
+    models = []
+    for e in cfg['markets']:
+        try:
+            models.append(one(e))
+        except Exception as ex:
+            failures.append(f'{e["key"]}: {ex}')
+            models.append({**e, 'venue': e.get('venue', ''), 'url': e.get('url', ''), 'chips': [], 'series_ids': [],
+                           'meta': 'Prices unavailable on the last update.'})
+    return models
+
+
+def finish_series_models(models, venues, by_id):
+    """Fill chips for entries that point at an already-tracked series, after the refresh."""
+    mf = venues['Manifold']
+    for model in models:
+        if model['kind'] != 'series' or model['series'] not in by_id:
+            continue
+        s = by_id[model['series']]
+        if s['venue'] == 'Manifold':
+            m = mf.market(qs(s['ledger'])['contractId'])
+            aid = qs(s['source']).get('answerId')
+            if aid:
+                a = next(a for a in m['answers'] if a['id'] == aid)
+                text = a.get('resolution') or f'{num(a["probability"] * 100, 1)}%'
+                meta = f'{mana(a.get("volume", 0))} play money on this outcome · part of a multi-outcome market'
+            else:
+                text = m.get('resolution') if m.get('isResolved') else f'{num(m["probability"] * 100, 1)}%'
+                n = m.get('uniqueBettorCount', 0)
+                meta = f'{mana(m.get("volume", 0))} play money · {n:,} trader{"s" if n != 1 else ""}'
+        else:
+            last = s['points'][-1] if s['points'] else None
+            text = f'{num(last[1], 1)}%' if last else '—'
+            meta = f'Real money · last price change {datetime.fromtimestamp(last[0], PACIFIC).strftime("%B %-d, %Y")}' if last else ''
+        model['chips'] = [{'label': model.get('deadline', ''), 'text': text, 'order': 0}]
+        model['meta'] = meta
+
+
+def esc(t):
+    return html.escape(str(t), quote=True)
+
+
+def badges(m):
+    out = []
+    if m.get('cost'):
+        out.append(f'<span class="badge cost-{m["cost"]}">{COST[m["cost"]]}</span>')
+    if m.get('mech'):
+        out.append(f'<span class="badge mech-{m["mech"]}">{MECH[m["mech"]]}</span>')
+    if m.get('confirm'):
+        out.append(f'<span class="badge confirm">{CONFIRM[m["confirm"]]}</span>')
+    return f'<div class="mk-badges">{"".join(out)}</div>' if out else ''
+
+
+def row_html(m):
+    def chip(c):
+        cls = 'chip chip-done' if c['text'] in ('YES', 'NO') else 'chip'
+        sub = '<span class="chip-s">' + esc(c['sub']) + '</span>' if c.get('sub') else ''
+        label = '<span class="chip-l">' + esc(c['label']) + '</span>' if c.get('label') else ''
+        return f'<span class="{cls}">{label}<strong>{esc(c["text"])}</strong>{sub}</span>'
+    chips = ''.join(chip(c) for c in m['chips'])
+    more = ''
+    if m.get('rules') or m.get('links'):
+        links = ''.join(f'<a href="{esc(u)}" target="_blank" rel="noopener">{esc(t)}</a>' for t, u in m.get('links', []))
+        more = (f'<details class="mk-more" data-key="{esc(m["key"])}"><summary class="cursor-interaction text-small minor">Settlement rule and sources</summary>'
+                + (f'<p class="text-small">{esc(m["rules"])}</p>' if m.get('rules') else '')
+                + (f'<div class="sources text-small minor">{links}</div>' if links else '') + '</details>')
+    title = f'<a href="{esc(m["url"])}" target="_blank" rel="noopener">{esc(m["title"])}</a>' if m.get('url') else esc(m['title'])
+    return (f'<article class="mk"><div class="mk-head"><h4 class="mk-title">{title}</h4><span class="mk-venue text-small">{esc(m.get("venue", ""))}</span></div>'
+            f'{badges(m)}<div class="mk-chips">{chips}</div>'
+            + (f'<p class="mk-meta text-small minor">{esc(m["meta"])}</p>' if m.get('meta') else '')
+            + (f'<p class="mk-note text-small minor">{esc(m["note"])}</p>' if m.get('note') else '')
+            + more + '</article>')
+
+
+def render_sections(cfg, models):
+    out = {}
+    parts = []
+    for lvl in cfg['levels']:
+        rows = [row_html(m) for m in models if m['section'] == 'ladder' and m['level'] == lvl['id']]
+        body = ''.join(rows) or '<p class="lvl-empty text-small minor">No market prices this level.</p>'
+        parts.append(f'<section class="lvl" aria-labelledby="lvl-{lvl["id"]}"><header class="lvl-head"><span class="lvl-id" aria-hidden="true">{lvl["id"]}</span>'
+                     f'<div><h3 id="lvl-{lvl["id"]}">Level {lvl["id"]} · {esc(lvl["name"])}</h3><p class="text-small minor">{esc(lvl["desc"])}</p></div></header>'
+                     f'<div class="lvl-rows">{body}</div></section>')
+    out['ladder'] = ''.join(parts)
+    for section in ('finding', 'response'):
+        out[section] = '<div class="lvl-rows">' + ''.join(row_html(m) for m in models if m['section'] == section) + '</div>'
+    return out
+
+
 # ---------------- build ----------------
 
 def load_page():
@@ -261,6 +511,9 @@ def build(prev):
     now = int(time.time())
     venues = {'Manifold': Manifold(), 'Kalshi': Kalshi(), 'Polymarket': Polymarket(), 'Futuur': Futuur()}
     failures = []
+    cfg = json.load(open(MARKETS, encoding='utf-8'))
+    tracked = [dict(s) for s in prev['series']]
+    models = discover(cfg, venues, tracked, failures)
 
     def refresh(s):
         try:
@@ -271,7 +524,7 @@ def build(prev):
             return s
 
     with ThreadPoolExecutor(max_workers=6) as pool:
-        series = list(pool.map(refresh, prev['series']))
+        series = list(pool.map(refresh, tracked))
     if failures and len(failures) == len(series):
         raise SystemExit('every source failed:\n' + '\n'.join(failures))
 
@@ -315,14 +568,8 @@ def build(prev):
     safe('manifold live', manifold_live)
 
     def poly_display(pid):
-        m = pm.market(pid.split('-', 1)[1])
-        if m.get('closed'):
-            prices = json.loads(m.get('outcomePrices') or '[]')
-            return ('YES' if prices and float(prices[0]) == 1 else 'NO'), (100 if prices and float(prices[0]) == 1 else 0)
-        bid, ask, last = (float(m[k]) if m.get(k) is not None else None for k in ('bestBid', 'bestAsk', 'lastTradePrice'))
-        # Polymarket displays the midpoint unless the spread is wider than 10¢, then the last trade.
-        p = (bid + ask) / 2 if bid is not None and ask is not None and ask - bid <= 0.10 else (last if last is not None else bid)
-        return show_pct(p * 100), round(p * 100, 2)
+        text, p, _ = poly_price(pm.market(pid.split('-', 1)[1]))
+        return text, (round(p, 2) if p is not None else 0)
 
     def poly_live():
         for gid, ids in POLY_GROUPS.items():
@@ -366,8 +613,16 @@ def build(prev):
             T[f'ft.{s["id"]}'] = f'{num(p, 1)}%'
             T[f'ft.{s["id"]}.note'] = f'Real-money price. Last price change {datetime.fromtimestamp(t, PACIFIC).strftime("%B %-d, %Y")}; checked {pacific_short(now)}.'
 
+    def sections():
+        finish_series_models(models, venues, {s['id']: s for s in series})
+        live['html'] = render_sections(cfg, models)
+    safe('ladder', sections)
+    if 'html' not in live and prev.get('live', {}).get('html'):
+        live['html'] = prev['live']['html']
+
+    order = [entry_group(cfg['levels'], {'section': 'ladder', 'level': l['id']}) for l in cfg['levels']] + list(SECTION_GROUP.values())
     asof = max([now] + [p[0] for s in series for p in s['points']])
-    return {'asof': asof, 'series': series, 'unavailable': prev.get('unavailable', []), 'live': live}, failures
+    return {'asof': asof, 'series': series, 'groupOrder': order, 'unavailable': prev.get('unavailable', []), 'live': live}, failures
 
 
 def render(page, m, data):
@@ -386,6 +641,8 @@ def render(page, m, data):
         key = match.group(1)
         return match.group(0) if key not in fill else re.sub(r'--p:[\d.]+%', f'--p:{fill[key]}%', match.group(0))
     page = re.sub(r'<i\b[^>]*\bdata-live-fill="([^"]+)"[^>]*>', sub_fill, page)
+    for key, frag in data['live'].get('html', {}).items():
+        page = re.sub(rf'(<!--live:{key}-->).*?(<!--/live:{key}-->)', lambda mm: mm.group(1) + frag + mm.group(2), page, flags=re.S)
     page = re.sub(r'(<time data-live="updated" datetime=")[^"]*"', rf'\g<1>{data["live"]["updated_iso"]}"', page)
     return page
 
