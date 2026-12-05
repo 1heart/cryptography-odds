@@ -28,8 +28,11 @@ binary slug), `mf-multi` (Manifold multiple-choice slug), `series` (a contract a
 chart data) and `static` (venues without a usable API). Adding an entry is enough: the next
 `update.py` run fetches it, renders its row and starts charting every contract in it.
 
-Badges: cost (`theory`, `real`, `signal`, `policy`), mechanism (`classical`, `quantum`,
+Badges: cost (`theory`, `practical` — feasibility shown, `demo` — executed break, `signal`, `policy`), mechanism (`classical`, `quantum`,
 `either`) and `confirm` (`official` or `private`), taken from each market's resolution rules.
+
+A source that fails keeps its previous data and is reported as a warning; the run fails only
+when nothing at all could be refreshed, so one flaky venue never blocks a deploy.
 
 ## What doesn't update
 

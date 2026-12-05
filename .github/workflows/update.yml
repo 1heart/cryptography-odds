@@ -30,7 +30,8 @@ jobs:
         with:
           python-version: '3.12'
       - name: Fetch latest prices
-        run: python3 update.py
+        # Start from the deployed data so points the venues no longer return are kept.
+        run: python3 update.py --seed-url "https://yixinlin.com/cryptography-odds/data.json"
       - name: Assemble site
         run: |
           mkdir -p _site
@@ -55,12 +56,15 @@ jobs:
           echo "page_url=$(echo "$resp" | jq -r .page_url)" >> "$GITHUB_OUTPUT"
           status_url=$(echo "$resp" | jq -r .status_url)
           for i in $(seq 1 60); do
-            status=$(gh api "$status_url" -q .status)
+            # A failed status request is retried; only a terminal deployment state ends the loop.
+            status=$(gh api "$status_url" -q .status 2>/dev/null || echo "unknown")
             echo "deployment status: $status"
             case "$status" in
               succeed) exit 0 ;;
-              deployment_failed|deployment_lost|deployment_content_failed|deployment_perms_error|deployment_attempt_error) exit 1 ;;
+              deployment_failed|deployment_lost|deployment_content_failed|deployment_perms_error|deployment_cancelled) exit 1 ;;
             esac
             sleep 5
           done
-          echo "timed out waiting for deployment"; exit 1
+          echo "timed out waiting for deployment; cancelling it"
+          gh api -X POST "repos/$GITHUB_REPOSITORY/pages/deployments/$GITHUB_SHA/cancel" >/dev/null 2>&1 || true
+          exit 1
