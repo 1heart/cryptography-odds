@@ -25,10 +25,8 @@ jobs:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
-      # actions/checkout can't fetch SHA-256 repositories, so clone with plain git.
-      - name: Check out
-        run: git clone --depth 1 --branch "${GITHUB_REF_NAME}" "https://github.com/${GITHUB_REPOSITORY}.git" .
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7   # v7+ supports SHA-256 repositories
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Fetch latest prices
@@ -39,7 +37,7 @@ jobs:
           cp odds.html _site/index.html
           cp odds.html data.json _site/
       - id: upload
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: _site
       # actions/deploy-pages can't find artifacts in SHA-256 repositories,
